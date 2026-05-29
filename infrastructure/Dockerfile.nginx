@@ -1,0 +1,47 @@
+# =============================================================================
+# DataMonks Nginx Reverse Proxy — Alpine Linux
+# =============================================================================
+# Production-grade reverse proxy with:
+# - Gzip compression
+# - Security headers
+# - WebSocket support for /socket.io
+# - Rate limiting ready
+# - SSL/TLS termination
+# =============================================================================
+
+FROM nginx:alpine
+
+LABEL maintainer="DataMonks Engineering <dev@datamonks.africa>"
+LABEL description="DataMonks AI Business Assistant — Nginx Reverse Proxy"
+LABEL version="1.0.0"
+
+# Install additional nginx modules and utilities
+# - nginx-module-vts: Virtual host traffic status (optional monitoring)
+# - curl: For health checks
+# - tzdata: For timezone support (Africa/Nairobi default)
+RUN apk add --no-cache curl tzdata
+
+# Set timezone for East African operations
+ENV TZ=Africa/Nairobi
+
+# Remove default nginx configuration
+RUN rm -f /etc/nginx/conf.d/default.conf
+
+# Create directories for SSL, cache, and logs
+RUN mkdir -p /etc/nginx/ssl /var/cache/nginx /var/log/nginx
+
+# Copy custom nginx configuration
+COPY infrastructure/nginx.conf /etc/nginx/nginx.conf
+
+# Validate nginx configuration on build
+RUN nginx -t
+
+# Expose HTTP and HTTPS ports
+EXPOSE 80 443
+
+# Health check — verify nginx is responding
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost/health || exit 1
+
+# Run nginx in foreground (Docker best practice)
+CMD ["nginx", "-g", "daemon off;"]

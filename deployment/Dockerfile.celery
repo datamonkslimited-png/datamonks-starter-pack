@@ -1,0 +1,162 @@
+# ============================================================================
+# DataMonks - Dedicated Celery Worker Dockerfile
+# ============================================================================
+# This Dockerfile builds a container optimized for running Celery workers.
+# It is kept separate from the backend API container to allow independent
+# scaling of background task processing capacity.
+#
+# BUILD:
+#   docker build -f deployment/Dockerfile.celery -t datamonks-worker:latest .
+#
+# RUN (Worker):
+#   docker run -d --name datamonks-worker \\
+#     -e DATABASE_URL=postgresql://... \\
+#     -e CELERY_BROKER_URL=redis://... \\
+#     -e CELERY_RESULT_BACKEND=redis://... \\
+#     datamonks-worker:latest
+#
+# RUN (Beat Scheduler):
+#   docker run -d --name datamonks-beat \\
+#     -e CELERY_BROKER_URL=redis://... \\
+#     datamonks-worker:latest celery -A app.celery_app beat -l info
+#
+# SCALING:
+#   Increase worker count: --scale worker=4 (Docker Compose)
+#   In Kubernetes: replicas: N
+#   In AWS ECS: task count N
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# Base image with Python 3.12
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim-bookworm AS base
+
+# Set environment variables
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONFAULTHANDLER=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=60 \
+    POETRY_NO_INTERACTION=1 \
+    POETRY_VIRTUALENVS_CREATE=false \
+    POETRY_CACHE_DIR=/tmp/poetry_cache
+
+WORKDIR /app
+
+# ---------------------------------------------------------------------------
+# Build stage: Install system dependencies and Python packages
+# ---------------------------------------------------------------------------
+FROM base AS builder
+
+# Install system build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    gcc \
+    libpq-dev \
+    libffi-dev \
+    libssl-dev \
+    python3-dev \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Poetry
+RUN pip install --no-cache-dir poetry==1.8.2
+
+# Copy dependency definitions
+COPY backend/pyproject.toml backend/poetry.lock* ./
+
+# Install Python dependencies (without the app itself)
+RUN poetry install --no-root --only main,worker && rm -rf $POETRY_CACHE_DIR
+
+# ---------------------------------------------------------------------------
+# Production stage: Minimal runtime image
+# ---------------------------------------------------------------------------
+FROM base AS production
+
+LABEL maintainer="DataMonks Engineering <engineering@datamonks.africa>" \
+      description="DataMonks Celery Worker - Background task processor" \
+      version="1.0.0"
+
+# Install runtime system dependencies only
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpq5 \
+    libffi8 \
+    curl \
+    # Clean up
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
+
+# Create non-root user for security
+RUN groupadd -r celery && useradd -r -g celery -d /app -s /sbin/nologin celery
+
+# Copy installed Python packages from builder
+COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
+COPY --from=builder /usr/local/bin/celery /usr/local/bin/
+COPY --from=builder /usr/local/bin/poetry /usr/local/bin/
+
+# Copy application code
+COPY --chown=celery:celery backend/app ./app
+COPY --chown=celery:celery backend/alembic.ini ./
+COPY --chown=celery:celery backend/alembic ./alembic
+
+# Create directories for logs and temp files
+RUN mkdir -p /app/logs /app/tmp && chown -R celery:celery /app
+
+# Switch to non-root user
+USER celery
+
+# Health check for the worker
+# Uses Celery's inspect command to verify the worker is responsive
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+  CMD celery -A app.celery_app inspect ping --destination celery@$HOSTNAME || exit 1
+
+# Default command: Start Celery worker with recommended settings
+# - pool=prefork: Standard process-based pool
+# - concurrency=4: Number of worker processes (adjust based on CPU/RAM)
+# - prefetch_multiplier=1: Prevents one worker from hoarding tasks
+# - acks_late=True: Tasks are acknowledged after completion (prevents loss on crash)
+# - max_tasks_per_child=1000: Restart workers periodically to prevent memory leaks
+# - task_events=True: Enable task events for monitoring
+CMD ["celery", "-A", "app.celery_app", "worker", \
+     "--loglevel=info", \
+     "--pool=prefork", \
+     "--concurrency=4", \
+     "--prefetch-multiplier=1", \
+     "--task-events", \
+     "--hostname=celery@%h"]
+
+# ---------------------------------------------------------------------------
+# Alternative commands (override via docker run or docker-compose):
+# ---------------------------------------------------------------------------
+# Worker with higher concurrency (CPU-intensive tasks):
+#   --concurrency=8
+#
+# Worker with gevent pool (I/O-bound tasks like API calls):
+#   --pool=gevent --concurrency=100
+#
+# Beat scheduler (cron-like task scheduler):
+#   celery -A app.celery_app beat -l info
+#
+# Flower monitoring UI:
+#   celery -A app.celery_app flower --port=5555
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Development stage: Includes dev dependencies and hot-reload
+# ---------------------------------------------------------------------------
+FROM builder AS development
+
+RUN poetry install --no-root --with dev,test && rm -rf $POETRY_CACHE_DIR
+
+COPY backend/app ./app
+COPY backend/alembic.ini ./
+COPY backend/alembic ./alembic
+
+# Install watchdog for auto-reload during development
+RUN pip install watchdog
+
+CMD ["watchmedo", "auto-restart", "--directory=./app", "--pattern=*.py", \
+     "--recursive", "--", \
+     "celery", "-A", "app.celery_app", "worker", \
+     "--loglevel=debug", "--pool=solo"]

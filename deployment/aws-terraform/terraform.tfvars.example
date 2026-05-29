@@ -1,0 +1,115 @@
+# ============================================================================
+# DataMonks Platform - Terraform Variables (Example)
+# ============================================================================
+# Copy this file to terraform.tfvars and fill in your values.
+# NEVER commit terraform.tfvars with real secrets to version control.
+#
+# Usage:
+#   cp terraform.tfvars.example terraform.tfvars
+#   # Edit terraform.tfvars with your values
+#   terraform plan -var-file="terraform.tfvars"
+#   terraform apply -var-file="terraform.tfvars"
+#
+# For sensitive values, prefer environment variables:
+#   export TF_VAR_db_password="super-secret-password"
+#   export TF_VAR_app_secret_key="your-secret-key"
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# Project & Environment
+# ---------------------------------------------------------------------------
+project_name = "datamonks"
+environment  = "production"
+# For African market, use af-south-1 (Cape Town) or eu-west-1 (Ireland)
+aws_region = "af-south-1"
+
+# ---------------------------------------------------------------------------
+# Domain & SSL
+# ---------------------------------------------------------------------------
+domain_name    = "app.datamonks.africa"
+api_subdomain  = "api.datamonks.africa"
+route53_zone_id = "Z1234567890ABCDEF"  # Your Route53 hosted zone ID
+enable_custom_domain = true
+
+# ---------------------------------------------------------------------------
+# Database (MVP Settings)
+# ---------------------------------------------------------------------------
+db_instance_class     = "db.t3.medium"
+db_allocated_storage  = 20
+db_max_allocated_storage = 100
+db_storage_type       = "gp3"
+db_multi_az           = false  # Enable for production HA
+db_backup_retention_period = 7
+db_deletion_protection     = false  # Enable for production safety
+db_performance_insights_enabled = true
+
+# Database credentials (use env vars for production!)
+# db_password = "change-me-in-env-var"
+
+# ---------------------------------------------------------------------------
+# Redis / ElastiCache
+# ---------------------------------------------------------------------------
+redis_node_type = "cache.t3.micro"
+redis_num_cache_nodes = 1
+
+# ---------------------------------------------------------------------------
+# ECS Container Resources
+# ---------------------------------------------------------------------------
+backend_task_cpu      = 512
+backend_task_memory   = 1024
+backend_desired_count = 1
+backend_min_count     = 1
+backend_max_count     = 4
+
+celery_worker_cpu         = 512
+celery_worker_memory      = 1024
+celery_worker_desired_count = 1
+
+celery_beat_cpu     = 256
+celery_beat_memory  = 512
+
+frontend_task_cpu     = 256
+frontend_task_memory  = 512
+
+# ---------------------------------------------------------------------------
+# Auto-scaling
+# ---------------------------------------------------------------------------
+autoscaling_cpu_target    = 70
+autoscaling_memory_target = 75
+
+# ---------------------------------------------------------------------------
+# Monitoring
+# ---------------------------------------------------------------------------
+enable_container_insights = true
+log_retention_days        = 30
+enable_alarms             = true
+
+# ---------------------------------------------------------------------------
+# Container Images
+# ---------------------------------------------------------------------------
+# Set after building and pushing images to ECR:
+# backend_image_repository = "123456789012.dkr.ecr.af-south-1.amazonaws.com/datamonks-backend"
+# backend_image_tag        = "v1.0.0"
+# celery_image_tag         = "v1.0.0"
+# frontend_image_repository = "123456789012.dkr.ecr.af-south-1.amazonaws.com/datamonks-frontend"
+# frontend_image_tag       = "v1.0.0"
+
+# ---------------------------------------------------------------------------
+# Security
+# ---------------------------------------------------------------------------
+enable_waf    = false
+enable_guardduty = false
+
+# ---------------------------------------------------------------------------
+# API Keys & Secrets (USE ENVIRONMENT VARIABLES - DO NOT PUT IN THIS FILE)
+# ---------------------------------------------------------------------------
+# Set these via environment variables instead:
+# export TF_VAR_app_secret_key="your-secret-key-here"
+# export TF_VAR_encryption_key="your-encryption-key-here"
+# export TF_VAR_db_password="your-db-password-here"
+# export TF_VAR_openai_api_key="sk-..."
+# export TF_VAR_anthropic_api_key="sk-ant-..."
+# export TF_VAR_whatsapp_api_token="..."
+# export TF_VAR_whatsapp_webhook_verify_token="..."
+# export TF_VAR_paystack_secret_key="sk_..."
+# export TF_VAR_sentry_dsn="https://..."

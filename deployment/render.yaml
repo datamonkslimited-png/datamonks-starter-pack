@@ -1,0 +1,456 @@
+# ============================================================================
+# DataMonks AI Business Assistant Platform - Render.com Blueprint
+# ============================================================================
+# This Blueprint defines the complete infrastructure for the DataMonks platform
+# on Render.com. It is designed for MVP-first deployment with clear upgrade paths.
+#
+# USAGE:
+#   1. Fork/push the DataMonks repo to GitHub/GitLab
+#   2. In Render Dashboard, click "Blueprints" -> "New Blueprint Instance"
+#   3. Paste the repo URL and this file will be detected automatically
+#   4. Fill in environment variable values when prompted
+#   5. Click "Apply" to provision all services
+#
+# COST (MVP): ~$25-45/month
+#   - PostgreSQL:  $15/month (Starter plan, 1GB RAM, 10GB storage)
+#   - Redis:       $0-10/month (Redis Cloud free tier or Render paid)
+#   - Web Service: $7-19/month (Starter/Standard plan)
+#   - Static Site: $0/month (free tier)
+#
+# SERVICES OVERVIEW:
+#   - datamonks-db:     Managed PostgreSQL with PostGIS extension
+#   - datamonks-redis:  Redis key-value store (use Redis Cloud or Docker)
+#   - datamonks-api:    FastAPI backend application
+#   - datamonks-web:    Next.js frontend (static export)
+#   - datamonks-worker: Celery background task worker
+#
+# HEALTH CHECKS:
+#   - API:  GET /health
+#   - Web:  N/A (static site)
+# ============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL Database (Managed)
+  # ---------------------------------------------------------------------------
+  - type: pserv
+    name: datamonks-db
+    runtime: docker
+    plan: starter
+    repo: https://github.com/datamonks/platform
+    envVars:
+      - key: POSTGRES_USER
+        generateValue: true
+      - key: POSTGRES_PASSWORD
+        generateValue: true
+      - key: POSTGRES_DB
+        value: datamonks
+      - key: POSTGRES_INITDB_ARGS
+        value: "-E UTF8"
+    disk:
+      name: postgres-data
+      mountPath: /var/lib/postgresql/data
+      sizeGB: 10
+    healthCheckPath: /health
+    dockerfilePath: ./deployment/Dockerfile.postgres
+    autoDeploy: false
+
+  # ---------------------------------------------------------------------------
+  # Redis Service
+  #   Option A: Use Redis Cloud (recommended) - set REDIS_URL in env vars
+  #   Option B: Use Render Docker service (below)
+  #   Option C: Use Upstash Redis - set REDIS_URL in env vars
+  # ---------------------------------------------------------------------------
+  - type: pserv
+    name: datamonks-redis
+    runtime: image
+    image:
+      url: redis:7-alpine
+    plan: starter
+    disk:
+      name: redis-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: REDIS_PASSWORD
+        generateValue: true
+    healthCheckPath: /health
+    dockerContext: .
+    dockerfilePath: ./deployment/Dockerfile.redis
+    autoDeploy: false
+
+  # ---------------------------------------------------------------------------
+  # FastAPI Backend Service
+  #   Serves the REST API, WebSocket connections, and webhook endpoints
+  #   for WhatsApp/Messenger/Instagram integrations.
+  # ---------------------------------------------------------------------------
+  - type: web
+    name: datamonks-api
+    runtime: docker
+    plan: starter
+    region: oregon
+    repo: https://github.com/datamonks/platform
+    branch: main
+    dockerContext: ./backend
+    dockerfilePath: ./backend/Dockerfile
+    healthCheckPath: /api/v1/health
+    # Auto-deploy on push to main branch
+    autoDeploy: true
+    # Number of instances (increase for production)
+    numInstances: 1
+    # Environment variables
+    envVars:
+      # --- Application ---
+      - key: APP_NAME
+        value: DataMonks API
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ENCRYPTION_KEY
+        sync: false  # User must set this manually
+
+      # --- Database (PostgreSQL + PostGIS) ---
+      - key: DATABASE_URL
+        fromService:
+          name: datamonks-db
+          type: pserv
+          property: connectionString
+      - key: POSTGRES_DB
+        value: datamonks
+      - key: DB_POOL_SIZE
+        value: "10"
+      - key: DB_MAX_OVERFLOW
+        value: "20"
+      - key: DB_POOL_TIMEOUT
+        value: "30"
+
+      # --- Redis ---
+      - key: REDIS_URL
+        fromService:
+          name: datamonks-redis
+          type: pserv
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          name: datamonks-redis
+          type: pserv
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          name: datamonks-redis
+          type: pserv
+          property: connectionString
+
+      # --- CORS & Frontend URL ---
+      - key: FRONTEND_URL
+        value: https://datamonks-web.onrender.com
+      - key: ALLOWED_HOSTS
+        value: "datamonks-api.onrender.com,app.datamonks.africa"
+      - key: CORS_ORIGINS
+        value: "https://datamonks-web.onrender.com,https://app.datamonks.africa,https://www.datamonks.africa"
+
+      # --- AI / LLM Providers ---
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: HUGGINGFACE_API_KEY
+        sync: false
+
+      # --- WhatsApp Business API ---
+      - key: WHATSAPP_API_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_BUSINESS_ACCOUNT_ID
+        sync: false
+      - key: WHATSAPP_WEBHOOK_VERIFY_TOKEN
+        generateValue: true
+      - key: META_APP_SECRET
+        sync: false
+
+      # --- Messenger / Instagram ---
+      - key: MESSENGER_PAGE_ACCESS_TOKEN
+        sync: false
+      - key: MESSENGER_PAGE_ID
+        sync: false
+      - key: MESSENGER_APP_SECRET
+        sync: false
+      - key: INSTAGRAM_ACCOUNT_ID
+        sync: false
+
+      # --- Authentication ---
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: JWT_EXPIRATION_HOURS
+        value: "24"
+      - key: REFRESH_TOKEN_DAYS
+        value: "7"
+
+      # --- Email (SMTP / SendGrid) ---
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM_EMAIL
+        value: noreply@datamonks.africa
+      - key: SENDGRID_API_KEY
+        sync: false
+
+      # --- Payments (Paystack / Flutterwave) ---
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_PUBLIC_KEY
+        sync: false
+      - key: FLUTTERWAVE_SECRET_KEY
+        sync: false
+      - key: FLUTTERWAVE_PUBLIC_KEY
+        sync: false
+
+      # --- Monitoring ---
+      - key: SENTRY_DSN
+        sync: false
+
+      # --- Feature Flags ---
+      - key: ENABLE_ANALYTICS
+        value: "true"
+      - key: ENABLE_WEBSOCKET
+        value: "true"
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "100"
+
+  # ---------------------------------------------------------------------------
+  # Celery Worker Service
+  #   Background task processor for AI conversations, notifications,
+  #   scheduled reports, and data processing.
+  #   Scales independently from the API service.
+  # ---------------------------------------------------------------------------
+  - type: worker
+    name: datamonks-worker
+    runtime: docker
+    plan: starter
+    region: oregon
+    repo: https://github.com/datamonks/platform
+    branch: main
+    dockerContext: .
+    dockerfilePath: ./deployment/Dockerfile.celery
+    autoDeploy: true
+    envVars:
+      # --- Application ---
+      - key: APP_NAME
+        value: DataMonks Worker
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: SECRET_KEY
+        fromService:
+          name: datamonks-api
+          type: web
+          property: envVars.SECRET_KEY
+      - key: ENCRYPTION_KEY
+        sync: false
+
+      # --- Database ---
+      - key: DATABASE_URL
+        fromService:
+          name: datamonks-db
+          type: pserv
+          property: connectionString
+      - key: DB_POOL_SIZE
+        value: "5"
+
+      # --- Redis / Celery ---
+      - key: REDIS_URL
+        fromService:
+          name: datamonks-redis
+          type: pserv
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          name: datamonks-redis
+          type: pserv
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          name: datamonks-redis
+          type: pserv
+          property: connectionString
+      - key: CELERY_WORKER_CONCURRENCY
+        value: "4"
+      - key: CELERY_WORKER_PREFETCH_MULTIPLIER
+        value: "1"
+      - key: CELERY_TASK_ALWAYS_EAGER
+        value: "false"
+      - key: CELERY_TASK_ACKS_LATE
+        value: "true"
+      - key: CELERY_WORKER_MAX_TASKS_PER_CHILD
+        value: "1000"
+
+      # --- AI / LLM Providers ---
+      - key: OPENAI_API_KEY
+        fromService:
+          name: datamonks-api
+          type: web
+          property: envVars.OPENAI_API_KEY
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: ANTHROPIC_API_KEY
+        fromService:
+          name: datamonks-api
+          type: web
+          property: envVars.ANTHROPIC_API_KEY
+
+      # --- WhatsApp ---
+      - key: WHATSAPP_API_TOKEN
+        fromService:
+          name: datamonks-api
+          type: web
+          property: envVars.WHATSAPP_API_TOKEN
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        fromService:
+          name: datamonks-api
+          type: web
+          property: envVars.WHATSAPP_PHONE_NUMBER_ID
+
+      # --- Monitoring ---
+      - key: SENTRY_DSN
+        fromService:
+          name: datamonks-api
+          type: web
+          property: envVars.SENTRY_DSN
+
+  # ---------------------------------------------------------------------------
+  # Celery Beat Scheduler
+  #   Cron-like scheduler for periodic tasks (reports, cleanup, etc.)
+  # ---------------------------------------------------------------------------
+  - type: worker
+    name: datamonks-beat
+    runtime: docker
+    plan: starter
+    region: oregon
+    repo: https://github.com/datamonks/platform
+    branch: main
+    dockerContext: .
+    dockerfilePath: ./deployment/Dockerfile.celery
+    dockerCommand: celery -A app.celery_app beat -l info --scheduler redisbeat.RedisScheduler
+    autoDeploy: true
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_URL
+        fromService:
+          name: datamonks-db
+          type: pserv
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          name: datamonks-redis
+          type: pserv
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          name: datamonks-redis
+          type: pserv
+          property: connectionString
+
+  # ---------------------------------------------------------------------------
+  # Next.js Frontend (Static Site)
+  #   Built as static HTML/CSS/JS and served via Render's CDN.
+  #   For SSR mode, change type to 'web' and use a Node runtime.
+  # ---------------------------------------------------------------------------
+  - type: static
+    name: datamonks-web
+    runtime: static
+    plan: starter
+    repo: https://github.com/datamonks/platform
+    branch: main
+    buildCommand: cd frontend && npm ci && npm run build
+    staticPublishPath: ./frontend/out
+    # For Next.js static export, the output directory is 'out/'
+    # Ensure next.config.js has: output: 'export'
+    autoDeploy: true
+    # Environment variables available at build time
+    envVars:
+      - key: NEXT_PUBLIC_API_URL
+        value: https://datamonks-api.onrender.com/api/v1
+      - key: NEXT_PUBLIC_APP_URL
+        value: https://datamonks-web.onrender.com
+      - key: NEXT_PUBLIC_WS_URL
+        value: wss://datamonks-api.onrender.com/ws
+      - key: NEXT_PUBLIC_SENTRY_DSN
+        sync: false
+    # Headers for security and caching
+    headers:
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      - path: /_next/static/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
+      - path: /static/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
+    # SPA fallback for client-side routing
+    routes:
+      - type: rewrite
+        source: /dashboard/*
+        destination: /dashboard.html
+      - type: rewrite
+        source: /chat/*
+        destination: /chat.html
+      - type: rewrite
+        source: /settings/*
+        destination: /settings.html
+
+# ============================================================================
+# OPTIONAL: Add a cron job for database backups
+# ============================================================================
+# Uncomment to enable automated daily backups to S3-compatible storage
+#
+#  - type: cron
+#    name: datamonks-db-backup
+#    runtime: docker
+#    plan: starter
+#    schedule: "0 2 * * *"  # Daily at 2 AM UTC
+#    repo: https://github.com/datamonks/platform
+#    dockerfilePath: ./deployment/Dockerfile.backup
+#    envVars:
+#      - key: DATABASE_URL
+#        fromService:
+#          name: datamonks-db
+#          type: pserv
+#          property: connectionString
+#      - key: AWS_ACCESS_KEY_ID
+#        sync: false
+#      - key: AWS_SECRET_ACCESS_KEY
+#        sync: false
+#      - key: S3_BACKUP_BUCKET
+#        sync: false
+#      - key: S3_BACKUP_PREFIX
+#        value: datamonks/db-backups
+#      - key: BACKUP_RETENTION_DAYS
+#        value: "30"

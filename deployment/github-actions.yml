@@ -1,0 +1,593 @@
+# ============================================================================
+# DataMonks Platform - GitHub Actions CI/CD Pipeline
+# ============================================================================
+# This workflow handles the complete CI/CD pipeline for the DataMonks platform:
+#   - Continuous Integration: Test and lint on push/PR
+#   - Continuous Delivery: Deploy to Render on merge to main
+#   - Continuous Deployment: Deploy to AWS on version tag release
+#
+# REQUIRED SECRETS (set in GitHub Settings > Secrets and variables > Actions):
+#   General:
+#     - GH_TOKEN                 (for release creation)
+#
+#   Render Deployment:
+#     - RENDER_SERVICE_ID        (Render API service ID)
+#     - RENDER_API_KEY           (Render API key)
+#
+#   AWS Deployment:
+#     - AWS_ACCESS_KEY_ID        (IAM user access key)
+#     - AWS_SECRET_ACCESS_KEY    (IAM user secret key)
+#     - AWS_REGION               (e.g., af-south-1)
+#     - ECR_REGISTRY             (e.g., 123456789012.dkr.ecr.af-south-1.amazonaws.com)
+#
+#   Database Migrations:
+#     - DATABASE_URL             (for running migrations)
+#
+#   Notifications:
+#     - SLACK_WEBHOOK_URL        (optional, for deployment notifications)
+#
+# USAGE:
+#   1. Save as .github/workflows/ci-cd.yml in your repository
+#   2. Set all required secrets in GitHub
+#   3. Push to main -> triggers Render deployment
+#   4. Push tag v*.*.* -> triggers AWS deployment
+# ============================================================================
+
+name: DataMonks CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, 'release/*']
+    tags: ['v*']
+  pull_request:
+    branches: [main, develop]
+
+env:
+  PYTHON_VERSION: '3.12'
+  NODE_VERSION: '20'
+  POETRY_VERSION: '1.8.2'
+
+# Prevent concurrent deployments
+cancel-in-progress: true
+group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  # ============================================================================
+  # JOB 1: Python Backend Tests
+  # ============================================================================
+  test-backend:
+    name: Test Backend (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: datamonks_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          version: ${{ env.POETRY_VERSION }}
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Load cached dependencies
+        id: cached-poetry-dependencies
+        uses: actions/cache@v4
+        with:
+          path: backend/.venv
+          key: venv-${{ runner.os }}-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/poetry.lock') }}
+
+      - name: Install dependencies
+        working-directory: ./backend
+        run: poetry install --no-interaction --with dev,test
+
+      - name: Run linting (Ruff)
+        working-directory: ./backend
+        run: |
+          poetry run ruff check app/ --output-format=github
+          poetry run ruff format --check app/
+
+      - name: Run type checking (Mypy)
+        working-directory: ./backend
+        run: poetry run mypy app/ --ignore-missing-imports
+
+      - name: Run security scan (Bandit)
+        working-directory: ./backend
+        run: poetry run bandit -r app/ -f json -o bandit-report.json || true
+
+      - name: Run tests with coverage
+        working-directory: ./backend
+        env:
+          DATABASE_URL: postgresql://test:test@localhost:5432/datamonks_test
+          REDIS_URL: redis://localhost:6379/0
+          CELERY_BROKER_URL: redis://localhost:6379/0
+          CELERY_RESULT_BACKEND: redis://localhost:6379/0
+          APP_ENV: testing
+          SECRET_KEY: test-secret-key-not-for-production
+          ENCRYPTION_KEY: test-encryption-key-32bytes!!
+        run: |
+          poetry run pytest tests/ \
+            --cov=app \
+            --cov-report=xml \
+            --cov-report=term-missing:skip-covered \
+            --cov-fail-under=70 \
+            -v \
+            --tb=short
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          file: ./backend/coverage.xml
+          flags: backend
+          name: backend-coverage
+          fail_ci_if_error: false
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-test-results
+          path: |
+            backend/htmlcov/
+            backend/bandit-report.json
+
+  # ============================================================================
+  # JOB 2: Frontend Lint & Build
+  # ============================================================================
+  test-frontend:
+    name: Test Frontend (Next.js)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ./frontend
+        run: npm ci
+
+      - name: Run ESLint
+        working-directory: ./frontend
+        run: npm run lint
+
+      - name: Run type checking
+        working-directory: ./frontend
+        run: npm run type-check
+
+      - name: Run unit tests
+        working-directory: ./frontend
+        run: npm run test:ci
+
+      - name: Build frontend
+        working-directory: ./frontend
+        env:
+          NEXT_PUBLIC_API_URL: https://api-staging.datamonks.africa/api/v1
+          NEXT_PUBLIC_APP_URL: https://app-staging.datamonks.africa
+          NEXT_PUBLIC_WS_URL: wss://api-staging.datamonks.africa/ws
+        run: npm run build
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frontend-build
+          path: frontend/out/
+
+  # ============================================================================
+  # JOB 3: Build & Push Docker Images
+  # ============================================================================
+  build-images:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-frontend]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    timeout-minutes: 30
+
+    strategy:
+      matrix:
+        include:
+          - service: backend
+            dockerfile: ./backend/Dockerfile
+            context: ./backend
+            repository: datamonks-backend
+          - service: celery
+            dockerfile: ./deployment/Dockerfile.celery
+            context: .
+            repository: datamonks-celery
+          - service: frontend
+            dockerfile: ./frontend/Dockerfile
+            context: ./frontend
+            repository: datamonks-frontend
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'af-south-1' }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Extract metadata
+        id: meta
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/v}
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "tag=$VERSION" >> $GITHUB_OUTPUT
+            echo "latest=false" >> $GITHUB_OUTPUT
+          else
+            echo "tag=sha-${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+            echo "latest=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build and push ${{ matrix.service }}
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ matrix.repository }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.latest == 'true' && format('{0}/{1}:latest', steps.login-ecr.outputs.registry, matrix.repository) || '' }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          platforms: linux/amd64
+
+  # ============================================================================
+  # JOB 4: Database Migrations (Render)
+  # ============================================================================
+  migrate-render:
+    name: Run DB Migrations (Render)
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-frontend]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: render-production
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          version: ${{ env.POETRY_VERSION }}
+
+      - name: Install dependencies
+        working-directory: ./backend
+        run: poetry install --no-interaction --only main,dev
+
+      - name: Run Alembic migrations
+        working-directory: ./backend
+        env:
+          DATABASE_URL: ${{ secrets.RENDER_DATABASE_URL }}
+        run: |
+          echo "Running database migrations..."
+          poetry run alembic upgrade head
+          echo "Migrations complete!"
+
+      - name: Verify migration status
+        working-directory: ./backend
+        env:
+          DATABASE_URL: ${{ secrets.RENDER_DATABASE_URL }}
+        run: |
+          poetry run alembic current
+
+  # ============================================================================
+  # JOB 5: Deploy to Render
+  # ============================================================================
+  deploy-render:
+    name: Deploy to Render
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-frontend, migrate-render]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: render-production
+    timeout-minutes: 15
+
+    steps:
+      - name: Deploy to Render
+        uses: johnbeynon/render-deploy-action@v0.0.8
+        with:
+          service-id: ${{ secrets.RENDER_API_SERVICE_ID }}
+          api-key: ${{ secrets.RENDER_API_KEY }}
+          wait-for-success: true
+
+      - name: Deploy Celery Worker to Render
+        uses: johnbeynon/render-deploy-action@v0.0.8
+        with:
+          service-id: ${{ secrets.RENDER_WORKER_SERVICE_ID }}
+          api-key: ${{ secrets.RENDER_API_KEY }}
+          wait-for-success: true
+
+      - name: Health check
+        run: |
+          echo "Waiting for deployment to stabilize..."
+          sleep 30
+          API_URL="${{ vars.RENDER_API_URL }}"
+          MAX_RETRIES=12
+          RETRY_DELAY=10
+          for i in $(seq 1 $MAX_RETRIES); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$API_URL/api/v1/health" || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "Health check passed! Service is running."
+              exit 0
+            fi
+            echo "Attempt $i/$MAX_RETRIES: Health check returned $STATUS, retrying in ${RETRY_DELAY}s..."
+            sleep $RETRY_DELAY
+          done
+          echo "Health check failed after $MAX_RETRIES attempts!"
+          exit 1
+
+  # ============================================================================
+  # JOB 6: Deploy to AWS (on tag release)
+  # ============================================================================
+  deploy-aws:
+    name: Deploy to AWS ECS
+    runs-on: ubuntu-latest
+    needs: [build-images]
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: aws-production
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'af-south-1' }}
+
+      - name: Extract version
+        id: version
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/v}
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "image_tag=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+
+      - name: Terraform Init
+        working-directory: ./deployment/aws-terraform
+        run: terraform init
+
+      - name: Terraform Plan
+        working-directory: ./deployment/aws-terraform
+        run: |
+          terraform plan \
+            -var="backend_image_tag=${{ steps.version.outputs.image_tag }}" \
+            -var="celery_image_tag=${{ steps.version.outputs.image_tag }}" \
+            -var="frontend_image_tag=${{ steps.version.outputs.image_tag }}" \
+            -var="backend_image_repository=${{ secrets.ECR_REGISTRY }}/datamonks-backend" \
+            -var="frontend_image_repository=${{ secrets.ECR_REGISTRY }}/datamonks-frontend" \
+            -out=tfplan
+
+      - name: Terraform Apply
+        working-directory: ./deployment/aws-terraform
+        run: terraform apply -auto-approve tfplan
+
+      - name: Run database migrations on ECS
+        run: |
+          echo "Triggering database migration task..."
+          TASK_DEF=$(aws ecs list-task-definitions --family-prefix datamonks-production-backend --sort DESC --max 1 --query 'taskDefinitionArns[0]' --output text)
+          CLUSTER=$(aws ecs list-clusters --query 'clusterArns[0]' --output text)
+          
+          aws ecs run-task \
+            --cluster "$CLUSTER" \
+            --launch-type FARGATE \
+            --task-definition "$TASK_DEF" \
+            --overrides '{"containerOverrides": [{"name": "backend", "command": ["alembic", "upgrade", "head"]}]}' \
+            --network-configuration "awsvpcConfiguration={subnets=[],securityGroups=[],assignPublicIp=DISABLED}"
+
+      - name: Update ECS services
+        run: |
+          CLUSTER=$(aws ecs list-clusters --query 'clusterArns[0]' --output text)
+          IMAGE_TAG="${{ steps.version.outputs.image_tag }}"
+          ECR="${{ secrets.ECR_REGISTRY }}"
+          
+          # Update backend service
+          aws ecs update-service \
+            --cluster "$CLUSTER" \
+            --service datamonks-production-backend \
+            --force-new-deployment
+          
+          # Update Celery worker
+          aws ecs update-service \
+            --cluster "$CLUSTER" \
+            --service datamonks-production-celery \
+            --force-new-deployment
+          
+          # Update Celery beat
+          aws ecs update-service \
+            --cluster "$CLUSTER" \
+            --service datamonks-production-celery-beat \
+            --force-new-deployment
+          
+          # Update frontend
+          aws ecs update-service \
+            --cluster "$CLUSTER" \
+            --service datamonks-production-frontend \
+            --force-new-deployment
+
+      - name: Wait for services to stabilize
+        run: |
+          CLUSTER=$(aws ecs list-clusters --query 'clusterArns[0]' --output text)
+          for SERVICE in backend celery celery-beat frontend; do
+            echo "Waiting for $SERVICE to stabilize..."
+            aws ecs wait services-stable \
+              --cluster "$CLUSTER" \
+              --services "datamonks-production-$SERVICE" || echo "Warning: $SERVICE did not stabilize in time"
+          done
+
+      - name: Health check
+        run: |
+          API_URL="https://${{ vars.AWS_API_DOMAIN }}"
+          MAX_RETRIES=20
+          RETRY_DELAY=15
+          for i in $(seq 1 $MAX_RETRIES); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$API_URL/api/v1/health" || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "AWS health check passed! Service is running."
+              exit 0
+            fi
+            echo "Attempt $i/$MAX_RETRIES: Health check returned $STATUS, retrying in ${RETRY_DELAY}s..."
+            sleep $RETRY_DELAY
+          done
+          echo "Health check failed after $MAX_RETRIES attempts!"
+          exit 1
+
+      - name: Slack notification
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          text: |
+            AWS Deployment ${{ job.status == 'success' && 'succeeded' || 'failed' }}
+            Version: ${{ steps.version.outputs.version }}
+            Commit: ${{ github.sha }}
+            Author: ${{ github.actor }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true
+
+  # ============================================================================
+  # JOB 7: Create GitHub Release (on tag)
+  # ============================================================================
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    needs: [deploy-aws]
+    if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Extract version
+        id: version
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/v}
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Generate release notes
+        id: release_notes
+        run: |
+          echo "## DataMonks Platform v${{ steps.version.outputs.version }}" > RELEASE_NOTES.md
+          echo "" >> RELEASE_NOTES.md
+          echo "### Deployment Summary" >> RELEASE_NOTES.md
+          echo "- **Version:** ${{ steps.version.outputs.version }}" >> RELEASE_NOTES.md
+          echo "- **Commit:** ${{ github.sha }}" >> RELEASE_NOTES.md
+          echo "- **Author:** ${{ github.actor }}" >> RELEASE_NOTES.md
+          echo "- **Date:** $(date -u +'%Y-%m-%d %H:%M UTC')" >> RELEASE_NOTES.md
+          echo "" >> RELEASE_NOTES.md
+          echo "### Changelog" >> RELEASE_NOTES.md
+          git log --pretty=format:"- %s (%h)" $(git describe --tags --abbrev=0 HEAD~1 2>/dev/null || echo HEAD~10)..HEAD >> RELEASE_NOTES.md || echo "- See commit history for details" >> RELEASE_NOTES.md
+          echo "" >> RELEASE_NOTES.md
+          echo "### Deployment Targets" >> RELEASE_NOTES.md
+          echo "- [x] AWS ECS (Production)" >> RELEASE_NOTES.md
+          echo "- [ ] Render (Manual)" >> RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: ${{ contains(github.ref, '-beta') || contains(github.ref, '-alpha') }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ============================================================================
+  # JOB 8: Cleanup old images
+  # ============================================================================
+  cleanup:
+    name: Cleanup Old Images
+    runs-on: ubuntu-latest
+    needs: [deploy-aws]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    timeout-minutes: 10
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'af-south-1' }}
+
+      - name: Cleanup old ECR images
+        run: |
+          ECR="${{ secrets.ECR_REGISTRY }}"
+          for REPO in datamonks-backend datamonks-celery datamonks-frontend; do
+            echo "Cleaning up old images in $REPO..."
+            aws ecr describe-images \
+              --repository-name "$REPO" \
+              --query 'sort_by(imageDetails,& imagePushedAt)[*].imageDigest' \
+              --output text | tr '\t' '\n' | head -n -15 | while read DIGEST; do
+                echo "Deleting image $DIGEST from $REPO"
+                aws ecr batch-delete-image \
+                  --repository-name "$REPO" \
+                  --image-ids imageDigest="$DIGEST" || true
+            done
+          done
